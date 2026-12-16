@@ -2096,6 +2096,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn password_is_refused_when_keys_are_configured() {
+        let keys = AuthorizedKeys::parse(&openssh_public(&ed25519_key())).unwrap();
+        let mut client = restricted_client(Some(keys)).await;
+        let auth = client
+            .authenticate_password("sandbox", "password")
+            .await
+            .expect("password authentication should not error");
+        assert!(!auth.success());
+    }
+
+    #[tokio::test]
+    async fn keyboard_interactive_is_refused_when_keys_are_configured() {
+        let keys = AuthorizedKeys::parse(&openssh_public(&ed25519_key())).unwrap();
+        let mut client = restricted_client(Some(keys)).await;
+        let response = client
+            .authenticate_keyboard_interactive_start("sandbox", None::<String>)
+            .await
+            .expect("keyboard-interactive authentication should not error");
+        assert!(
+            matches!(
+                response,
+                russh::client::KeyboardInteractiveAuthResponse::Failure { .. }
+            ),
+            "keyboard-interactive must fail without prompting"
+        );
+    }
+
+    #[tokio::test]
+    async fn certificate_for_an_authorized_key_is_refused() {
+        use russh::keys::ssh_key::certificate::{Builder, CertType};
+
+        let customer = ed25519_key();
+        let keys = AuthorizedKeys::parse(&openssh_public(&customer)).unwrap();
+        let authority = ed25519_key();
+        let mut builder = Builder::new(
+            vec![0u8; 16],
+            customer.public_key().key_data().clone(),
+            0,
+            u64::MAX,
+        )
+        .expect("certificate builder");
+        builder.cert_type(CertType::User).expect("cert type");
+        builder.valid_principal("sandbox").expect("principal");
+        let certificate = builder.sign(&authority).expect("sign certificate");
+
+        let mut client = restricted_client(Some(keys)).await;
+        let auth = client
+            .authenticate_openssh_cert("sandbox", Arc::new(customer), certificate)
+            .await
+            .expect("certificate authentication should not error");
+        // The server trusts no certificate authority: a certificate is refused
+        // even when it certifies an authorized key.
+        assert!(!auth.success());
+    }
+
+    #[tokio::test]
     async fn unrestricted_server_keeps_accepting_none_and_any_key() {
         let mut client = restricted_client(None).await;
         assert!(authenticate_with(&mut client, &ed25519_key()).await);

@@ -163,13 +163,16 @@ gateway operator, must control who can open a shell in the sandbox.
 
 | Setting | Scope | Environment variable | Effect |
 |---|---|---|---|
-| `OPENSHELL_SSH_AUTHORIZED_KEYS_FILE` | Supervisor environment | `OPENSHELL_SSH_AUTHORIZED_KEYS_FILE` | Path to a file of OpenSSH public keys, one per line. The in-sandbox SSH server then accepts only those keys and refuses `none` authentication. A missing, empty, or unparsable file stops the SSH server from starting. The sandbox runtime provides the file; the gateway does not deliver it. |
+| `OPENSHELL_SSH_AUTHORIZED_KEYS_FILE` | Supervisor environment | `OPENSHELL_SSH_AUTHORIZED_KEYS_FILE` | Path to a file of OpenSSH public keys, one per line. The in-sandbox SSH server then accepts only those keys and refuses `none`, password, keyboard-interactive, and certificate authentication, and the supervisor refuses TCP relays to sandbox ports. A missing, empty, or unparsable file stops the SSH server from starting. The sandbox runtime provides the file; the gateway does not deliver it. |
 | `require_client_ssh` | `[openshell.gateway]` | `OPENSHELL_REQUIRE_CLIENT_SSH` | Refuses `ExecSandbox` and `ExecSandboxInteractive`, which the gateway runs over its own SSH session, and refuses TCP relays to sandbox ports, which bypass SSH. This covers `ForwardTcp` TCP targets and service routing. Clients connect and forward ports with `openshell sandbox connect` and `openshell sandbox forward`, which run SSH on the client. |
 | `disable_gateway_peers` | `[openshell.gateway]` | `OPENSHELL_DISABLE_GATEWAY_PEERS` | Does not authenticate gateway peers and refuses `PeerRelay`. Only valid for a single-replica gateway; a gateway with a shared store refuses to start with it. |
 
 With an authorized key file set, client SSH offers the user's own keys, so the
-user's private key must match a key in the file. Set `require_client_ssh` with
-it, or gateway-run exec and TCP relays reach the sandbox without that key.
+user's private key must match a key in the file. The sandbox enforces the file
+itself: gateway-run exec, which authenticates with `none`, and TCP relays are
+refused inside the sandbox, and service routing to sandbox ports is unavailable.
+`require_client_ssh` refuses the same requests at the gateway, with a clear
+error, for every sandbox.
 
 ## Request ID capacity
 

@@ -1377,10 +1377,46 @@ async fn open_target(
     port_forward: &Arc<BoundaryLoopbackConnector>,
     expected_ssh_peer_pid: Option<u32>,
 ) -> Result<Box<dyn TargetStream>, Box<dyn std::error::Error + Send + Sync>> {
+    let authorized_keys_file =
+        std::env::var_os(openshell_core::sandbox_env::SSH_AUTHORIZED_KEYS_FILE);
+    open_target_with(
+        relay_open,
+        ssh_socket_path,
+        port_forward,
+        expected_ssh_peer_pid,
+        authorized_keys_file.as_deref(),
+    )
+    .await
+}
+
+/// Refuse TCP relays when the sandbox restricts SSH to authorized keys.
+///
+/// A TCP relay reaches sandbox loopback ports without passing the SSH server's
+/// key check, so an authorized key file would otherwise not limit who reaches
+/// the services inside the sandbox.
+fn ensure_tcp_relay_allowed(authorized_keys_file: Option<&std::ffi::OsStr>) -> Result<(), String> {
+    if authorized_keys_file.is_some() {
+        return Err(
+            "tcp relay refused: this sandbox restricts access to authorized SSH keys".to_string(),
+        );
+    }
+    Ok(())
+}
+
+async fn open_target_with(
+    relay_open: &RelayOpen,
+    ssh_socket_path: &std::path::Path,
+    port_forward: &Arc<BoundaryLoopbackConnector>,
+    expected_ssh_peer_pid: Option<u32>,
+    authorized_keys_file: Option<&std::ffi::OsStr>,
+) -> Result<Box<dyn TargetStream>, Box<dyn std::error::Error + Send + Sync>> {
     #[cfg(not(unix))]
     let _ = (ssh_socket_path, expected_ssh_peer_pid);
     match relay_open.target.as_ref() {
-        Some(relay_open::Target::Tcp(target)) => open_tcp_target(target, port_forward).await,
+        Some(relay_open::Target::Tcp(target)) => {
+            ensure_tcp_relay_allowed(authorized_keys_file)?;
+            open_tcp_target(target, port_forward).await
+        }
         Some(relay_open::Target::Ssh(_)) | None => {
             if ssh_socket_path.as_os_str().is_empty() {
                 return Err("SSH access is not configured for this supervisor".into());
@@ -1589,6 +1625,65 @@ mod ocsf_event_tests {
             proxy_port: 3128,
             origin: openshell_ocsf::EventOrigin::Supervisor,
         }
+    }
+
+    #[tokio::test]
+    async fn tcp_relay_is_refused_when_ssh_is_restricted_to_authorized_keys() {
+        // The connector panics if reached: the refusal must come first.
+        let connector: Arc<BoundaryLoopbackConnector> =
+            rpc_test::loopback(Arc::new(UnusedLoopbackConnector));
+        let keys = std::ffi::OsString::from("/run/openshell/authorized_keys");
+        let Err(err) = open_target_with(
+            &tcp_relay_open("restricted", "127.0.0.1", 8080),
+            std::path::Path::new(""),
+            &connector,
+            None,
+            Some(&keys),
+        )
+        .await
+        else {
+            panic!("tcp relay must be refused under an authorized key file");
+        };
+        assert!(err.to_string().contains("tcp relay refused"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn tcp_relay_passes_the_key_check_without_an_authorized_key_file() {
+        let connector: Arc<BoundaryLoopbackConnector> =
+            rpc_test::loopback(Arc::new(UnusedLoopbackConnector));
+        // A non-loopback host stops at target validation, after the key check.
+        let Err(err) = open_target_with(
+            &tcp_relay_open("unrestricted", "10.0.0.1", 8080),
+            std::path::Path::new(""),
+            &connector,
+            None,
+            None,
+        )
+        .await
+        else {
+            panic!("non-loopback target must still be rejected");
+        };
+        assert!(err.to_string().contains("must be loopback"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn ssh_relay_still_reaches_the_ssh_path_under_an_authorized_key_file() {
+        let connector: Arc<BoundaryLoopbackConnector> =
+            rpc_test::loopback(Arc::new(UnusedLoopbackConnector));
+        let keys = std::ffi::OsString::from("/run/openshell/authorized_keys");
+        // No SSH socket here, so the SSH branch answers; the TCP refusal does not.
+        let Err(err) = open_target_with(
+            &ssh_relay_open("restricted-ssh"),
+            std::path::Path::new(""),
+            &connector,
+            None,
+            Some(&keys),
+        )
+        .await
+        else {
+            panic!("missing SSH adapter must fail explicitly");
+        };
+        assert!(err.to_string().contains("not configured"), "{err}");
     }
 
     #[tokio::test]
