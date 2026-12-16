@@ -1,0 +1,230 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Build the gateway, supervisor and sandbox images of this fork and publish them
+# to ghcr.io/kubetee-ai/openshell/<component>. It follows build-images.yml and
+# build-binaries-linux.yml: the same composite actions, Dockerfiles, base images,
+# buildx provenance (mode=min) and SBOM attestation. It builds only the binaries
+# the three images need.
+#
+# Tag: <upstream version>-kubetee.<12-character commit>, for example
+# 0.1.12-kubetee.0123456789ab. A tag is published once: the job fails if it
+# already exists. Each job prints the published <image>:<tag>@sha256:<digest>.
+#
+# Pull requests to kubetee-main build the images without logging in or pushing.
+
+name: KubeTEE Images
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [kubetee-main]
+  pull_request:
+    branches: [kubetee-main]
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PUSH_IMAGES: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/kubetee-main' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  version:
+    name: Compute version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      image_tag: ${{ steps.v.outputs.image_tag }}
+      cargo_version: ${{ steps.v.outputs.cargo_version }}
+      source_sha: ${{ steps.v.outputs.source_sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Compute upstream version and image tag
+        id: v
+        run: |
+          set -euo pipefail
+          # Release tags live upstream; the fork's history contains their commits.
+          git fetch --no-tags --quiet https://github.com/ai-openshell/openshell 'refs/tags/v*:refs/tags/v*'
+          upstream_tag=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' --exclude '*-*' HEAD)
+          upstream_version="${upstream_tag#v}"
+          source_sha=$(git rev-parse HEAD)
+          short_sha="${source_sha:0:12}"
+          {
+            echo "image_tag=${upstream_version}-kubetee.${short_sha}"
+            echo "cargo_version=${upstream_version}+kubetee.${short_sha}"
+            echo "source_sha=${source_sha}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Upstream release ${upstream_tag}, commit ${source_sha}, image tag ${upstream_version}-kubetee.${short_sha}"
+
+  binaries:
+    name: ${{ matrix.binary }} (${{ matrix.triple }})
+    needs: version
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { package: openshell-gateway, binary: openshell-gateway, triple: x86_64-unknown-linux-gnu, runner: ubuntu-24.04 }
+          - { package: openshell-gateway, binary: openshell-gateway, triple: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm }
+          - { package: openshell-driver-docker, binary: openshell-driver-docker, triple: x86_64-unknown-linux-gnu, runner: ubuntu-24.04 }
+          - { package: openshell-driver-docker, binary: openshell-driver-docker, triple: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm }
+          - { package: openshell-driver-podman, binary: openshell-driver-podman, triple: x86_64-unknown-linux-gnu, runner: ubuntu-24.04 }
+          - { package: openshell-driver-podman, binary: openshell-driver-podman, triple: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm }
+          - { package: openshell-supervisor, binary: openshell-supervisor, triple: x86_64-unknown-linux-gnu, runner: ubuntu-24.04 }
+          - { package: openshell-supervisor, binary: openshell-supervisor, triple: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm }
+          - { package: openshell-sandbox, binary: openshell-sandbox, triple: x86_64-unknown-linux-musl, runner: ubuntu-24.04 }
+          - { package: openshell-sandbox, binary: openshell-sandbox, triple: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.source_sha }}
+          persist-credentials: false
+
+      # No Cachix token: the public cache is read, nothing is pushed.
+      - uses: ./.github/actions/setup-nix
+        with:
+          prepare-shell: "true"
+
+      - uses: ./.github/actions/build-rust-binary
+        with:
+          package: ${{ matrix.package }}
+          binary: ${{ matrix.binary }}
+          triple: ${{ matrix.triple }}
+          cargo-version: ${{ needs.version.outputs.cargo_version }}
+
+  images:
+    name: ${{ matrix.component }} image
+    needs: [version, binaries]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: gateway
+            binary: openshell-gateway
+            # The gateway image carries the Docker and Podman drivers it launches.
+            extra-pattern: openshell-driver-{docker,podman}
+            target-suffix: unknown-linux-gnu
+          - component: supervisor
+            binary: openshell-supervisor
+            extra-pattern: ""
+            target-suffix: unknown-linux-gnu
+          - component: sandbox
+            binary: openshell-sandbox
+            extra-pattern: ""
+            target-suffix: unknown-linux-musl
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      COMPONENT: ${{ matrix.component }}
+      IMAGE_REF: ghcr.io/kubetee-ai/openshell/${{ matrix.component }}:${{ needs.version.outputs.image_tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.source_sha }}
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-buildx
+
+      - name: Log in to GHCR
+        if: env.PUSH_IMAGES == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Refuse an existing tag
+        if: env.PUSH_IMAGES == 'true'
+        run: |
+          if docker buildx imagetools inspect "${IMAGE_REF}" > /dev/null 2>&1; then
+            echo "::error::${IMAGE_REF} already exists; tags are published once." >&2
+            exit 1
+          fi
+
+      - name: Download amd64 ${{ matrix.binary }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.binary }}-x86_64-${{ matrix.target-suffix }}
+          path: artifact/amd64
+
+      - name: Download arm64 ${{ matrix.binary }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.binary }}-aarch64-${{ matrix.target-suffix }}
+          path: artifact/arm64
+
+      - name: Download amd64 ${{ matrix.extra-pattern }}
+        if: matrix.extra-pattern != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ matrix.extra-pattern }}-x86_64-${{ matrix.target-suffix }}
+          merge-multiple: true
+          path: artifact/amd64
+
+      - name: Download arm64 ${{ matrix.extra-pattern }}
+        if: matrix.extra-pattern != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ matrix.extra-pattern }}-aarch64-${{ matrix.target-suffix }}
+          merge-multiple: true
+          path: artifact/arm64
+
+      - name: Stage binaries
+        run: |
+          for arch in amd64 arm64; do
+            for file in artifact/${arch}/*; do
+              install -Dm0755 "${file}" "deploy/docker/.build/prebuilt-binaries/${arch}/$(basename "${file}")"
+            done
+          done
+
+      # Base images are the digests pinned in deploy/docker/Dockerfile.*.
+      - name: Build ${{ matrix.component }} image
+        run: |
+          set -euo pipefail
+          output="type=image,push=${PUSH_IMAGES},oci-mediatypes=true,oci-artifact=true"
+          docker buildx build \
+            --builder openshell \
+            --platform linux/amd64,linux/arm64 \
+            --file "deploy/docker/Dockerfile.${COMPONENT}" \
+            --target "${COMPONENT}" \
+            --tag "${IMAGE_REF}" \
+            --cache-from "type=gha,scope=kubetee-${COMPONENT}" \
+            --cache-to "type=gha,mode=max,scope=kubetee-${COMPONENT}" \
+            --provenance=mode=min \
+            --attest type=sbom \
+            --output "${output}" \
+            --metadata-file "${RUNNER_TEMP}/metadata.json" \
+            .
+
+      - name: Print image digest
+        if: env.PUSH_IMAGES == 'true'
+        run: |
+          set -euo pipefail
+          digest=$(jq -r '."containerimage.digest"' "${RUNNER_TEMP}/metadata.json")
+          if [[ ! "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::buildx reported no image digest" >&2
+            exit 1
+          fi
+          echo "Published ${IMAGE_REF}@${digest}"
+          echo "\`${IMAGE_REF}@${digest}\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify SBOM attestation
+        if: env.PUSH_IMAGES == 'true'
+        env:
+          CONTAINER_ENGINE: docker
+        run: tasks/scripts/verify-image-sbom.sh "${IMAGE_REF}" --require-cargo
