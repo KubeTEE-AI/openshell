@@ -390,6 +390,16 @@ struct RunArgs {
     #[arg(long, env = "OPENSHELL_ENABLE_SANDBOX_UPDATES", default_value_t = false, action = ArgAction::Set)]
     enable_sandbox_updates: bool,
 
+    /// Refuse gateway-run exec (`ExecSandbox`, `ExecSandboxInteractive`) and TCP relays to sandbox
+    /// loopback ports, leaving only SSH relays whose SSH client is the caller.
+    #[arg(long, env = "OPENSHELL_REQUIRE_CLIENT_SSH", default_value_t = false, action = ArgAction::Set)]
+    require_client_ssh: bool,
+
+    /// Do not authenticate gateway peers, refusing `PeerRelay` and every other peer RPC. Only
+    /// valid for a single-replica gateway.
+    #[arg(long, env = "OPENSHELL_DISABLE_GATEWAY_PEERS", default_value_t = false, action = ArgAction::Set)]
+    disable_gateway_peers: bool,
+
     /// Activate workspace secrets only after every gateway that can serve traffic supports
     /// them. See the workspace secrets activation guidance.
     #[arg(long, env = "OPENSHELL_ENABLE_WORKSPACE_SECRETS", default_value_t = false, action = ArgAction::Set)]
@@ -781,6 +791,8 @@ fn assemble_server_config(
         .map_err(|error| miette::miette!("invalid service routing configuration: {error}"))?;
 
     config.enable_sandbox_updates = args.enable_sandbox_updates;
+    config.sandbox_access.require_client_ssh = args.require_client_ssh;
+    config.sandbox_access.disable_gateway_peers = args.disable_gateway_peers;
     config.workspace_secrets.enabled = args.enable_workspace_secrets;
     config.workspace_secrets.reveal_enabled = args.enable_secret_reveal;
     config.workspace_secrets.endpoint_updates_enabled = args.enable_secret_endpoint_updates;
@@ -1963,6 +1975,16 @@ fn merge_file_into_args(args: &mut RunArgs, file: &GatewayFileSection, matches: 
         && arg_defaulted(matches, "enable_sandbox_updates")
     {
         args.enable_sandbox_updates = enabled;
+    }
+    if let Some(enabled) = file.require_client_ssh
+        && arg_defaulted(matches, "require_client_ssh")
+    {
+        args.require_client_ssh = enabled;
+    }
+    if let Some(enabled) = file.disable_gateway_peers
+        && arg_defaulted(matches, "disable_gateway_peers")
+    {
+        args.disable_gateway_peers = enabled;
     }
     if let Some(enabled) = file.enable_workspace_secrets
         && arg_defaulted(matches, "enable_workspace_secrets")
@@ -3779,6 +3801,27 @@ mod tests {
             merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
             assert!(args.enable_sandbox_updates);
         });
+    }
+
+    #[test]
+    fn sandbox_access_restrictions_default_off_and_file_enables_them() {
+        Environment::new()
+            .remove("OPENSHELL_REQUIRE_CLIENT_SSH")
+            .remove("OPENSHELL_DISABLE_GATEWAY_PEERS")
+            .run(|| {
+                let (mut args, matches) = parse_with_args(&["openshell-gateway"]);
+                assert!(!args.require_client_ssh);
+                assert!(!args.disable_gateway_peers);
+                let defaults = openshell_core::Config::new(None);
+                assert!(!defaults.sandbox_access.require_client_ssh);
+                assert!(!defaults.sandbox_access.disable_gateway_peers);
+                let file = config_file_from_toml(
+                    "[openshell]\nversion = 2\n[openshell.gateway]\nrequire_client_ssh = true\ndisable_gateway_peers = true\n",
+                );
+                merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
+                assert!(args.require_client_ssh);
+                assert!(args.disable_gateway_peers);
+            });
     }
 
     #[test]

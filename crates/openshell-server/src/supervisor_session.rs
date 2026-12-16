@@ -30,7 +30,7 @@ use openshell_core::proto::{
 use openshell_core::transport_errors::is_expected_transport_close_status;
 
 use crate::ServerState;
-use crate::auth::principal::Principal;
+use crate::auth::principal::{PeerPrincipal, Principal};
 use crate::config_delivery::MAX_SUPERVISOR_CONFIG_MESSAGE_BYTES;
 use crate::config_delivery::session::{self as config_session, ConfigSessionState};
 use crate::gateway_metrics::{
@@ -1635,6 +1635,18 @@ pub async fn open_routed_relay_with_target(
     open_routed_relay_with_message(state, sandbox_id, relay_open, session_wait_timeout).await
 }
 
+/// Refuse a TCP relay into a sandbox when the gateway requires client-side SSH. A TCP relay
+/// reaches sandbox loopback ports without passing the sandbox SSH server's authentication.
+fn ensure_relay_target_allowed(state: &ServerState, relay_open: &RelayOpen) -> Result<(), Status> {
+    if state.config.sandbox_access.require_client_ssh && relay_kind(relay_open) == RelayKind::Tcp {
+        return Err(Status::permission_denied(
+            "TCP relays into sandboxes are disabled on this gateway; forward ports over SSH \
+             from the client instead",
+        ));
+    }
+    Ok(())
+}
+
 fn relay_kind(relay_open: &RelayOpen) -> RelayKind {
     // An absent target means SSH for compatibility with older callers.
     match relay_open.target.as_ref() {
@@ -1709,6 +1721,7 @@ pub async fn open_routed_relay_with_message(
     ),
     Status,
 > {
+    ensure_relay_target_allowed(state, &relay_open)?;
     let deadline = tokio::time::Instant::now() + session_wait_timeout;
     tokio::time::timeout_at(deadline, async {
         let mut backoff = SESSION_WAIT_INITIAL_BACKOFF;
@@ -2019,6 +2032,25 @@ async fn connect_peer_relay(
     Ok(gateway_stream)
 }
 
+/// Accept a `PeerRelay` only from an authenticated gateway replica, and only while gateway peers
+/// are enabled.
+fn authorize_peer_relay(
+    state: &ServerState,
+    principal: Option<&Principal>,
+) -> Result<PeerPrincipal, Status> {
+    if state.config.sandbox_access.disable_gateway_peers {
+        return Err(Status::permission_denied(
+            "gateway peer relay is disabled on this gateway",
+        ));
+    }
+    match principal {
+        Some(Principal::Peer(peer)) => Ok(peer.clone()),
+        _ => Err(Status::permission_denied(
+            "gateway peer principal is required",
+        )),
+    }
+}
+
 pub async fn handle_peer_relay(
     state: &Arc<ServerState>,
     request: Request<tonic::Streaming<PeerRelayFrame>>,
@@ -2028,14 +2060,7 @@ pub async fn handle_peer_relay(
     >,
     Status,
 > {
-    let peer = match request.extensions().get::<Principal>() {
-        Some(Principal::Peer(peer)) => peer.clone(),
-        _ => {
-            return Err(Status::permission_denied(
-                "gateway peer principal is required",
-            ));
-        }
-    };
+    let peer = authorize_peer_relay(state, request.extensions().get::<Principal>())?;
     let mut inbound = request.into_inner();
 
     let first = inbound
@@ -2061,6 +2086,7 @@ pub async fn handle_peer_relay(
     if relay_open.channel_id.is_empty() {
         return Err(Status::invalid_argument("relay channel_id is required"));
     }
+    ensure_relay_target_allowed(state, &relay_open)?;
 
     info!(
         sandbox_id = %init.sandbox_id,
@@ -5339,6 +5365,67 @@ mod tests {
                 Some(1)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn tcp_relays_are_refused_when_client_ssh_is_required() {
+        let mut state = crate::grpc::test_support::test_server_state().await;
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .config
+            .sandbox_access
+            .require_client_ssh = true;
+        seed_peer_token(&state);
+        let endpoint = spawn_fake_peer(FakePeerReply::EmptyOk).await;
+        state
+            .peer_routes
+            .store_owner("sbx-routing", &owner_at(&endpoint));
+
+        let err = open_routed_relay_with_target(
+            &state,
+            "sbx-routing",
+            relay_open::Target::Tcp(openshell_core::proto::TcpRelayTarget {
+                host: "127.0.0.1".into(),
+                port: 12345,
+            }),
+            String::new(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+        // SSH relays still go through: the sandbox SSH server authenticates them.
+        open_routed_relay_with_target(
+            &state,
+            "sbx-routing",
+            relay_open::Target::Ssh(SshRelayTarget {}),
+            String::new(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn peer_relay_is_refused_when_gateway_peers_are_disabled() {
+        let mut state = crate::grpc::test_support::test_server_state().await;
+        let peer = Principal::Peer(PeerPrincipal {
+            replica_id: "replica-peer".to_string(),
+            pod_uid: "pod-uid".to_string(),
+        });
+        let accepted = authorize_peer_relay(&state, Some(&peer)).unwrap();
+        assert_eq!(accepted.replica_id, "replica-peer");
+
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .config
+            .sandbox_access
+            .disable_gateway_peers = true;
+        let err = authorize_peer_relay(&state, Some(&peer)).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        assert!(err.message().contains("disabled"), "{err:?}");
+        assert!(authorize_peer_relay(&state, None).is_err());
     }
 
     #[tokio::test]

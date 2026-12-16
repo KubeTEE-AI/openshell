@@ -1128,7 +1128,16 @@ pub(crate) async fn run_server(
         );
     }
 
-    if std::env::var_os("KUBERNETES_SERVICE_HOST").is_some() {
+    if state.config.sandbox_access.disable_gateway_peers {
+        if !state.store.is_single_replica() {
+            return Err(Error::config(
+                "disable_gateway_peers requires a single-replica gateway; a gateway with a \
+                 shared store needs peer authentication to route supervisor relays"
+                    .to_string(),
+            ));
+        }
+        info!("gateway peer authentication and PeerRelay are disabled");
+    } else if std::env::var_os("KUBERNETES_SERVICE_HOST").is_some() {
         let namespace = std::env::var("OPENSHELL_POD_NAMESPACE").ok();
         let service_account = std::env::var("OPENSHELL_SERVICE_ACCOUNT_NAME").ok();
         match (namespace, service_account) {

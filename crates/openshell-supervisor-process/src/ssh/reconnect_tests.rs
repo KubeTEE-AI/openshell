@@ -132,6 +132,7 @@ impl Connection {
                 rpc_test::loopback(Arc::new(TestLoopbackConnector)),
                 rpc_test::exec(Arc::new(RejectingExec)),
                 Some(main),
+                None,
                 server_endpoint,
                 TEST_INTERVAL * 4,
             )

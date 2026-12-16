@@ -175,6 +175,12 @@ pub struct GatewayFileSection {
     /// Explicit activation only after the compatible deployment rollout ends.
     #[serde(default)]
     pub enable_sandbox_updates: Option<bool>,
+    /// Refuse gateway-run exec and TCP relays to sandbox loopback ports.
+    #[serde(default)]
+    pub require_client_ssh: Option<bool>,
+    /// Refuse gateway peer authentication and `PeerRelay` (single replica only).
+    #[serde(default)]
+    pub disable_gateway_peers: Option<bool>,
     /// Explicit activation only after every serving gateway supports workspace secrets.
     #[serde(default)]
     pub enable_workspace_secrets: Option<bool>,
