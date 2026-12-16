@@ -23,11 +23,12 @@ use openshell_core::VERSION;
 use openshell_ocsf::{
     ActionId, ActivityId, DispositionId, SeverityId, SshActivityBuilder, StatusId, ocsf_emit,
 };
-use russh::keys::{Algorithm, PrivateKey};
+use russh::keys::{Algorithm, PrivateKey, PublicKey};
 use russh::server::{Auth, ChannelOpenHandle, Handle, Session};
 use russh::{ChannelId, ChannelOpenFailure, Sig};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -99,6 +100,76 @@ pub fn parse_host_key(key: Option<&openshell_core::jwt::SecretSshHostKey>) -> Re
         ));
     }
     Ok(key)
+}
+
+/// Client public keys allowed to authenticate to the sandbox SSH server.
+///
+/// When configured, the server accepts only `publickey` authentication with one
+/// of these keys and refuses `none`. The key file is provided by the sandbox
+/// runtime, never by the gateway, so a caller that controls the gateway cannot
+/// open a session without the matching private key.
+#[derive(Debug)]
+pub struct AuthorizedKeys(Vec<PublicKey>);
+
+impl AuthorizedKeys {
+    /// Read keys from `path`: one OpenSSH public key per line. Blank lines and
+    /// lines starting with `#` are skipped; any other line must parse, and at
+    /// least one key is required.
+    pub fn load(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path).map_err(|error| {
+            miette::miette!(
+                "cannot read authorized SSH key file {}: {error}",
+                path.display()
+            )
+        })?;
+        Self::parse(&text).map_err(|error| error.context(format!("{}", path.display())))
+    }
+
+    fn parse(text: &str) -> Result<Self> {
+        let mut keys = Vec::new();
+        for (index, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let key = PublicKey::from_openssh(line).map_err(|_| {
+                miette::miette!(
+                    "authorized SSH key file line {} is not an OpenSSH public key",
+                    index + 1
+                )
+            })?;
+            keys.push(key);
+        }
+        if keys.is_empty() {
+            return Err(miette::miette!(
+                "authorized SSH key file contains no public key"
+            ));
+        }
+        Ok(Self(keys))
+    }
+
+    fn allows(&self, key: &PublicKey) -> bool {
+        self.0
+            .iter()
+            .any(|authorized| authorized.key_data() == key.key_data())
+    }
+}
+
+/// Load the authorized keys named by the value of
+/// [`openshell_core::sandbox_env::SSH_AUTHORIZED_KEYS_FILE`]. Unset keeps the
+/// server's default behavior; set but empty, missing, or unparsable fails so
+/// the server never starts without the restriction it was configured with.
+fn authorized_keys_from(setting: Option<OsString>) -> Result<Option<Arc<AuthorizedKeys>>> {
+    let Some(path) = setting else {
+        return Ok(None);
+    };
+    if path.is_empty() {
+        return Err(miette::miette!(
+            "{} is set but empty",
+            openshell_core::sandbox_env::SSH_AUTHORIZED_KEYS_FILE
+        ));
+    }
+    AuthorizedKeys::load(Path::new(&path)).map(|keys| Some(Arc::new(keys)))
 }
 
 fn ssh_server_init(
@@ -175,21 +246,50 @@ pub async fn run_ssh_server(
     main_session: Option<Arc<MainSession>>,
     host_key: PrivateKey,
 ) -> Result<()> {
-    let (listener, config, _ca_paths) =
-        match ssh_server_init(&listen_path, &ca_file_paths, shared_socket, host_key) {
-            Ok(v) => {
-                // Signal that the SSH server has bound the socket and is ready to
-                // accept connections. The parent task awaits this before spawning
-                // the entrypoint process, ensuring exec requests won't race
-                // against server startup.
-                let _ = ready_tx.send(Ok(()));
-                v
-            }
-            Err(err) => {
-                let _ = ready_tx.send(Err(err));
-                return Ok(());
-            }
-        };
+    serve_ssh(
+        listen_path,
+        ready_tx,
+        ca_file_paths,
+        shared_socket,
+        port_forward,
+        boundary_exec,
+        main_session,
+        host_key,
+        std::env::var_os(openshell_core::sandbox_env::SSH_AUTHORIZED_KEYS_FILE),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_ssh(
+    listen_path: PathBuf,
+    ready_tx: tokio::sync::oneshot::Sender<Result<()>>,
+    ca_file_paths: Option<(PathBuf, PathBuf)>,
+    shared_socket: bool,
+    port_forward: Arc<openshell_sandbox_backend::BoundaryLoopbackConnector>,
+    boundary_exec: Arc<openshell_sandbox_backend::BoundaryExec>,
+    main_session: Option<Arc<MainSession>>,
+    host_key: PrivateKey,
+    authorized_keys_file: Option<OsString>,
+) -> Result<()> {
+    let init = authorized_keys_from(authorized_keys_file).and_then(|authorized_keys| {
+        ssh_server_init(&listen_path, &ca_file_paths, shared_socket, host_key)
+            .map(|init| (init, authorized_keys))
+    });
+    let ((listener, config, _ca_paths), authorized_keys) = match init {
+        Ok(v) => {
+            // Signal that the SSH server has bound the socket and is ready to
+            // accept connections. The parent task awaits this before spawning
+            // the entrypoint process, ensuring exec requests won't race
+            // against server startup.
+            let _ = ready_tx.send(Ok(()));
+            v
+        }
+        Err(err) => {
+            let _ = ready_tx.send(Err(err));
+            return Ok(());
+        }
+    };
 
     let server_endpoint = Arc::new(ssh_server_endpoint(&listen_path));
     let mut consecutive_resource_errors = 0;
@@ -204,6 +304,7 @@ pub async fn run_ssh_server(
                 let boundary_exec = boundary_exec.clone();
                 let main_session = main_session.clone();
                 let server_endpoint = server_endpoint.clone();
+                let authorized_keys = authorized_keys.clone();
 
                 tokio::spawn(async move {
                     if let Err(err) = handle_connection(
@@ -212,6 +313,7 @@ pub async fn run_ssh_server(
                         port_forward,
                         boundary_exec,
                         main_session,
+                        authorized_keys,
                         server_endpoint.clone(),
                         SSH_PEER_TIMEOUT,
                     )
@@ -356,6 +458,7 @@ async fn handle_connection(
     port_forward: Arc<openshell_sandbox_backend::BoundaryLoopbackConnector>,
     boundary_exec: Arc<openshell_sandbox_backend::BoundaryExec>,
     main_session: Option<Arc<MainSession>>,
+    authorized_keys: Option<Arc<AuthorizedKeys>>,
     server_endpoint: Arc<openshell_ocsf::Endpoint>,
     peer_timeout: Duration,
 ) -> Result<()> {
@@ -374,7 +477,8 @@ async fn handle_connection(
             .build()
     );
 
-    let handler = SshHandler::new(port_forward, boundary_exec, main_session, server_endpoint);
+    let handler = SshHandler::new(port_forward, boundary_exec, main_session, server_endpoint)
+        .with_authorized_keys(authorized_keys);
     let stream = peer_stream::PeerStream::new(stream, peer_timeout);
     russh::server::run_stream(config, stream, handler)
         .await
@@ -443,6 +547,8 @@ struct SshHandler {
     main_session: Option<Arc<MainSession>>,
     /// This server's endpoint, named on every SSH event it emits.
     server_endpoint: Arc<openshell_ocsf::Endpoint>,
+    /// When set, only these client keys may authenticate.
+    authorized_keys: Option<Arc<AuthorizedKeys>>,
     channels: HashMap<ChannelId, ChannelState>,
 }
 
@@ -477,8 +583,29 @@ impl SshHandler {
             boundary_exec,
             main_session,
             server_endpoint,
+            authorized_keys: None,
             channels: HashMap::new(),
         }
+    }
+
+    fn with_authorized_keys(mut self, authorized_keys: Option<Arc<AuthorizedKeys>>) -> Self {
+        self.authorized_keys = authorized_keys;
+        self
+    }
+
+    fn refuse_authentication(&self, message: &str) -> Auth {
+        ocsf_emit!(
+            SshActivityBuilder::new(openshell_ocsf::ctx::ctx())
+                .dst_endpoint((*self.server_endpoint).clone())
+                .activity(ActivityId::Refuse)
+                .action(ActionId::Denied)
+                .disposition(DispositionId::Blocked)
+                .severity(SeverityId::Medium)
+                .status(StatusId::Failure)
+                .message(message.to_string())
+                .build()
+        );
+        Auth::reject()
     }
 }
 
@@ -486,14 +613,26 @@ impl russh::server::Handler for SshHandler {
     type Error = anyhow::Error;
 
     async fn auth_none(&mut self, _user: &str) -> Result<Auth, Self::Error> {
+        if self.authorized_keys.is_some() {
+            return Ok(
+                self.refuse_authentication("SSH authentication refused: authorized key required")
+            );
+        }
         Ok(Auth::Accept)
     }
 
     async fn auth_publickey(
         &mut self,
         _user: &str,
-        _public_key: russh::server::VerifiedPublicKey<'_>,
+        public_key: russh::server::VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
+        if let Some(authorized_keys) = self.authorized_keys.as_ref()
+            && !authorized_keys.allows(public_key.public_key)
+        {
+            return Ok(self.refuse_authentication(
+                "SSH authentication refused: public key is not authorized",
+            ));
+        }
         Ok(Auth::Accept)
     }
 
@@ -1870,6 +2009,181 @@ mod tests {
             .expect("auth_none should not error");
         assert!(matches!(auth, russh::client::AuthResult::Success));
         client
+    }
+
+    fn ed25519_key() -> PrivateKey {
+        PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("client key")
+    }
+
+    fn openssh_public(key: &PrivateKey) -> String {
+        key.public_key().to_openssh().expect("encode public key")
+    }
+
+    /// Connect an unauthenticated client to a handler restricted to `authorized`.
+    async fn restricted_client(
+        authorized: Option<AuthorizedKeys>,
+    ) -> russh::client::Handle<AcceptAnyServerKey> {
+        let mut server_config = russh::server::Config {
+            auth_rejection_time: Duration::from_millis(1),
+            ..Default::default()
+        };
+        server_config.keys.push(ed25519_key());
+        let handler = SshHandler::new(
+            rpc_test::loopback(Arc::new(TestLoopbackConnector)),
+            rpc_test::exec(Arc::new(RejectingExec)),
+            None,
+            Arc::new(ssh_server_endpoint(Path::new(
+                "/run/openshell/test/ssh.sock",
+            ))),
+        )
+        .with_authorized_keys(authorized.map(Arc::new));
+        let (server_stream, client_stream) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            if let Ok(session) =
+                russh::server::run_stream(Arc::new(server_config), server_stream, handler).await
+            {
+                let _ = session.await;
+            }
+        });
+        russh::client::connect_stream(
+            Arc::new(russh::client::Config::default()),
+            client_stream,
+            AcceptAnyServerKey,
+        )
+        .await
+        .expect("SSH handshake should complete over the duplex")
+    }
+
+    async fn authenticate_with(
+        client: &mut russh::client::Handle<AcceptAnyServerKey>,
+        key: &PrivateKey,
+    ) -> bool {
+        client
+            .authenticate_publickey(
+                "sandbox",
+                russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key.clone()), None),
+            )
+            .await
+            .expect("publickey authentication should not error")
+            .success()
+    }
+
+    #[tokio::test]
+    async fn authorized_key_is_accepted() {
+        let customer = ed25519_key();
+        let keys = AuthorizedKeys::parse(&openssh_public(&customer)).unwrap();
+        let mut client = restricted_client(Some(keys)).await;
+        assert!(authenticate_with(&mut client, &customer).await);
+    }
+
+    #[tokio::test]
+    async fn unauthorized_key_is_refused() {
+        let customer = ed25519_key();
+        let keys = AuthorizedKeys::parse(&openssh_public(&customer)).unwrap();
+        let mut client = restricted_client(Some(keys)).await;
+        assert!(!authenticate_with(&mut client, &ed25519_key()).await);
+    }
+
+    #[tokio::test]
+    async fn no_key_is_refused_when_keys_are_configured() {
+        let keys = AuthorizedKeys::parse(&openssh_public(&ed25519_key())).unwrap();
+        let mut client = restricted_client(Some(keys)).await;
+        let auth = client
+            .authenticate_none("sandbox")
+            .await
+            .expect("auth_none should not error");
+        assert!(!auth.success());
+    }
+
+    #[tokio::test]
+    async fn unrestricted_server_keeps_accepting_none_and_any_key() {
+        let mut client = restricted_client(None).await;
+        assert!(authenticate_with(&mut client, &ed25519_key()).await);
+        let mut client = restricted_client(None).await;
+        assert!(
+            client
+                .authenticate_none("sandbox")
+                .await
+                .expect("auth_none should not error")
+                .success()
+        );
+    }
+
+    #[test]
+    fn authorized_keys_file_skips_comments_and_accepts_several_keys() {
+        let first = ed25519_key();
+        let second = ed25519_key();
+        let text = format!(
+            "# customer keys\n\n{}\n  {} laptop\n",
+            openssh_public(&first),
+            openssh_public(&second)
+        );
+        let keys = AuthorizedKeys::parse(&text).unwrap();
+        assert!(keys.allows(first.public_key()));
+        assert!(keys.allows(second.public_key()));
+        assert!(!keys.allows(ed25519_key().public_key()));
+    }
+
+    #[test]
+    fn authorized_keys_file_fails_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(AuthorizedKeys::load(&temp.path().join("missing")).is_err());
+
+        let empty = temp.path().join("empty");
+        std::fs::write(&empty, "# no keys\n\n").unwrap();
+        assert!(AuthorizedKeys::load(&empty).is_err());
+
+        let garbage = temp.path().join("garbage");
+        let valid = openssh_public(&ed25519_key());
+        std::fs::write(&garbage, format!("{valid}\nnot-a-key\n")).unwrap();
+        let error = AuthorizedKeys::load(&garbage).unwrap_err();
+        assert!(format!("{error:?}").contains("line 2"));
+
+        let options = temp.path().join("options");
+        std::fs::write(&options, format!("restrict {valid}\n")).unwrap();
+        assert!(AuthorizedKeys::load(&options).is_err());
+    }
+
+    #[test]
+    fn authorized_keys_setting_fails_closed_when_set() {
+        let temp = tempfile::tempdir().unwrap();
+        let valid = temp.path().join("authorized_keys");
+        std::fs::write(&valid, openssh_public(&ed25519_key())).unwrap();
+
+        assert!(authorized_keys_from(None).unwrap().is_none());
+        assert!(authorized_keys_from(Some(OsString::new())).is_err());
+        assert!(authorized_keys_from(Some(temp.path().join("missing").into_os_string())).is_err());
+        assert!(
+            authorized_keys_from(Some(valid.into_os_string()))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ssh_server_reports_startup_failure_for_a_bad_key_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("ssh.sock");
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        serve_ssh(
+            socket.clone(),
+            ready_tx,
+            None,
+            false,
+            rpc_test::loopback(Arc::new(TestLoopbackConnector)),
+            rpc_test::exec(Arc::new(RejectingExec)),
+            None,
+            ed25519_key(),
+            Some(temp.path().join("missing").into_os_string()),
+        )
+        .await
+        .unwrap();
+        assert!(ready_rx.await.unwrap().is_err());
+        assert!(
+            !socket.exists(),
+            "the server must not listen without its key file"
+        );
     }
 
     #[cfg(unix)]

@@ -29,6 +29,14 @@ pub const CONTAINER_IMAGE_UID: &str = "OPENSHELL_CONTAINER_IMAGE_UID";
 /// Filesystem path to the UNIX socket used for the in-sandbox SSH server.
 pub const SSH_SOCKET_PATH: &str = "OPENSHELL_SSH_SOCKET_PATH";
 
+/// Path to a file of OpenSSH public keys, one per line, allowed to authenticate
+/// to the in-sandbox SSH server.
+///
+/// When set, the server refuses `none` authentication and any other key, and
+/// fails to start if the file is missing or holds no valid key. The sandbox
+/// runtime provides the file; the gateway does not deliver it.
+pub const SSH_AUTHORIZED_KEYS_FILE: &str = "OPENSHELL_SSH_AUTHORIZED_KEYS_FILE";
+
 /// Log level for the sandbox supervisor (e.g. `"debug"`, `"info"`, `"warn"`).
 pub const LOG_LEVEL: &str = "OPENSHELL_LOG_LEVEL";
 
