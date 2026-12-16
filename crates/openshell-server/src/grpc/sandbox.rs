@@ -2855,8 +2855,9 @@ fn pty_dimensions(cols: u32, rows: u32) -> (u32, u32) {
 }
 
 /// Refuse exec that the gateway runs inside a sandbox when the gateway requires client-side
-/// SSH. Gateway-run exec reaches the sandbox SSH server as the gateway, so it bypasses the
-/// sandbox's own authorized key.
+/// SSH. Gateway-run exec opens its own SSH session with `none` authentication, which a sandbox
+/// restricted to authorized keys refuses anyway; this setting refuses it up front, on every
+/// sandbox.
 fn ensure_gateway_exec_allowed(state: &ServerState) -> Result<(), Status> {
     if state.config.sandbox_access.require_client_ssh {
         return Err(Status::permission_denied(

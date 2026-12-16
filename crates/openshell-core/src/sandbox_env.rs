@@ -33,8 +33,9 @@ pub const SSH_SOCKET_PATH: &str = "OPENSHELL_SSH_SOCKET_PATH";
 /// to the in-sandbox SSH server.
 ///
 /// When set, the server refuses `none` authentication and any other key, and
-/// fails to start if the file is missing or holds no valid key. The sandbox
-/// runtime provides the file; the gateway does not deliver it.
+/// fails to start if the file is missing or holds no valid key. The supervisor
+/// also refuses TCP relays to sandbox ports, which would bypass the key check.
+/// The sandbox runtime provides the file; the gateway does not deliver it.
 pub const SSH_AUTHORIZED_KEYS_FILE: &str = "OPENSHELL_SSH_AUTHORIZED_KEYS_FILE";
 
 /// Log level for the sandbox supervisor (e.g. `"debug"`, `"info"`, `"warn"`).
