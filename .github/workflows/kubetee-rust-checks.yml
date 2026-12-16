@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Rust checks for pull requests to this fork's kubetee-main branch, on
+# GitHub-hosted runners. Upstream's Branch Checks run Rust lint and tests on
+# self-hosted runner labels this fork does not have. This runs format for the
+# workspace, then clippy and the library tests of the crates the fork changes.
+
+name: KubeTEE Rust Checks
+
+on:
+  pull_request:
+    branches: [kubetee-main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # Crates that carry fork changes. Add a crate here when a change touches it.
+  CHECKED_PACKAGES: -p openshell-core -p openshell-server -p openshell-supervisor-process
+
+jobs:
+  rust:
+    name: Rust format, lint and test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # No Cachix token: the public cache is read, nothing is pushed.
+      - uses: ./.github/actions/setup-nix
+        with:
+          prepare-shell: "true"
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: kubetee-rust-checks-v1
+
+      - name: Format
+        shell: nix develop -c bash -euo pipefail {0}
+        run: cargo fmt --all -- --check
+
+      - name: Lint
+        shell: nix develop -c bash -euo pipefail {0}
+        run: cargo clippy --locked ${CHECKED_PACKAGES} --all-targets -- -D warnings
+
+      - name: Test
+        shell: nix develop -c bash -euo pipefail {0}
+        env:
+          OPENSHELL_TELEMETRY_ENABLED: "false"
+        run: cargo test --locked ${CHECKED_PACKAGES} --lib
