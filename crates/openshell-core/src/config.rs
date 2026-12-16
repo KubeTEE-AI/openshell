@@ -394,6 +394,9 @@ pub struct Config {
     /// Disabled by default; not a license to run mixed-version writers.
     pub enable_sandbox_updates: bool,
 
+    /// Restrictions on how the gateway reaches into sandboxes.
+    pub sandbox_access: SandboxAccessConfig,
+
     /// Workspace secret activation and reveal settings.
     pub workspace_secrets: WorkspaceSecretsConfig,
 
@@ -682,6 +685,24 @@ pub struct MetricsTlsConfig {
     /// Whether metrics clients must present a certificate trusted by
     /// [`Self::client_ca_path`].
     pub require_client_auth: bool,
+}
+
+/// Restrictions on how the gateway reaches into sandboxes. All default to off.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxAccessConfig {
+    /// Refuse relays whose client is the gateway itself.
+    ///
+    /// This covers `ExecSandbox`, `ExecSandboxInteractive`, and TCP relays to
+    /// sandbox loopback ports (`ForwardTcp` TCP targets and service routing).
+    /// Only SSH relays whose SSH client is the caller remain, so the gateway
+    /// carries bytes it cannot read when the sandbox requires an authorized
+    /// client key.
+    pub require_client_ssh: bool,
+
+    /// Do not authenticate gateway peers, so `PeerRelay` is refused.
+    ///
+    /// Only valid for a single-replica gateway.
+    pub disable_gateway_peers: bool,
 }
 
 /// Workspace secret settings. All default to off.
@@ -1387,6 +1408,7 @@ impl Config {
             auth: GatewayAuthConfig::default(),
             enable_websocket_tunnel: false,
             enable_sandbox_updates: false,
+            sandbox_access: SandboxAccessConfig::default(),
             workspace_secrets: WorkspaceSecretsConfig::default(),
             gateway_interceptors: Vec::new(),
             provider_profile_sources: vec![GatewayProviderProfileSourceConfig::User],

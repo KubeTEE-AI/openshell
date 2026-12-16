@@ -2854,12 +2854,26 @@ fn pty_dimensions(cols: u32, rows: u32) -> (u32, u32) {
     )
 }
 
+/// Refuse exec that the gateway runs inside a sandbox when the gateway requires client-side
+/// SSH. Gateway-run exec reaches the sandbox SSH server as the gateway, so it bypasses the
+/// sandbox's own authorized key.
+fn ensure_gateway_exec_allowed(state: &ServerState) -> Result<(), Status> {
+    if state.config.sandbox_access.require_client_ssh {
+        return Err(Status::permission_denied(
+            "gateway-run exec is disabled on this gateway; connect over SSH from the client \
+             instead (openshell sandbox connect)",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn handle_exec_sandbox(
     state: &Arc<ServerState>,
     request: Request<ExecSandboxRequest>,
 ) -> Result<Response<ReceiverStream<Result<ExecSandboxEvent, Status>>>, Status> {
     use openshell_core::ObjectId;
 
+    ensure_gateway_exec_allowed(state)?;
     let principal = super::extract_principal(&request)?;
     let completion = request
         .extensions()
@@ -3454,6 +3468,7 @@ pub(super) async fn handle_exec_sandbox_interactive(
     state: &Arc<ServerState>,
     request: Request<tonic::Streaming<ExecSandboxInput>>,
 ) -> Result<Response<ReceiverStream<Result<ExecSandboxEvent, Status>>>, Status> {
+    ensure_gateway_exec_allowed(state)?;
     let (metadata, extensions, mut input_stream) = request.into_parts();
 
     let first_msg = input_stream
@@ -3485,6 +3500,7 @@ pub(super) async fn handle_exec_sandbox_interactive_start(
     state: &Arc<ServerState>,
     request: Request<ExecSandboxInput>,
 ) -> Result<Response<ReceiverStream<Result<ExecSandboxEvent, Status>>>, Status> {
+    ensure_gateway_exec_allowed(state)?;
     let principal = super::extract_principal(&request)?;
     let completion = request
         .extensions()
@@ -4536,6 +4552,54 @@ mod tests {
         assert_redacted, audited,
     };
     use crate::compute::NoopTestDriver;
+
+    async fn exec_state(require_client_ssh: bool) -> Arc<ServerState> {
+        let mut state = test_server_state().await;
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .config
+            .sandbox_access
+            .require_client_ssh = require_client_ssh;
+        state
+    }
+
+    fn refused_by_client_ssh_setting(status: &Status) -> bool {
+        status.code() == tonic::Code::PermissionDenied
+            && status.message().contains("gateway-run exec is disabled")
+    }
+
+    #[tokio::test]
+    async fn gateway_exec_is_refused_when_client_ssh_is_required() {
+        let state = exec_state(true).await;
+        let err = handle_exec_sandbox(&state, Request::new(ExecSandboxRequest::default()))
+            .await
+            .unwrap_err();
+        assert!(refused_by_client_ssh_setting(&err), "{err:?}");
+        let err = handle_exec_sandbox_interactive_start(
+            &state,
+            Request::new(ExecSandboxInput::default()),
+        )
+        .await
+        .unwrap_err();
+        assert!(refused_by_client_ssh_setting(&err), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn gateway_exec_passes_the_setting_check_when_off() {
+        let state = exec_state(false).await;
+        // Without a principal the request stops at the next check, past the setting.
+        let err = handle_exec_sandbox(&state, Request::new(ExecSandboxRequest::default()))
+            .await
+            .unwrap_err();
+        assert!(!refused_by_client_ssh_setting(&err), "{err:?}");
+        let err = handle_exec_sandbox_interactive_start(
+            &state,
+            Request::new(ExecSandboxInput::default()),
+        )
+        .await
+        .unwrap_err();
+        assert!(!refused_by_client_ssh_setting(&err), "{err:?}");
+    }
 
     #[test]
     fn exec_requires_ssh_channel_close_after_exit_status() {

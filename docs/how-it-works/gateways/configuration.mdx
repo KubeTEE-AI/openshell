@@ -156,6 +156,21 @@ Restart affected gateways and supervisors to apply changes. Existing admission
 deadlines stay unchanged. After a timeout, wait for cleanup before starting the
 sandbox again. CLI wait and image-preparation timeouts are separate settings.
 
+## Restrict operator access into sandboxes
+
+These settings are off by default. Turn them on when a sandbox owner, not the
+gateway operator, must control who can open a shell in the sandbox.
+
+| Setting | Scope | Environment variable | Effect |
+|---|---|---|---|
+| `OPENSHELL_SSH_AUTHORIZED_KEYS_FILE` | Supervisor environment | `OPENSHELL_SSH_AUTHORIZED_KEYS_FILE` | Path to a file of OpenSSH public keys, one per line. The in-sandbox SSH server then accepts only those keys and refuses `none` authentication. A missing, empty, or unparsable file stops the SSH server from starting. The sandbox runtime provides the file; the gateway does not deliver it. |
+| `require_client_ssh` | `[openshell.gateway]` | `OPENSHELL_REQUIRE_CLIENT_SSH` | Refuses `ExecSandbox` and `ExecSandboxInteractive`, which the gateway runs over its own SSH session, and refuses TCP relays to sandbox ports, which bypass SSH. This covers `ForwardTcp` TCP targets and service routing. Clients connect and forward ports with `openshell sandbox connect` and `openshell sandbox forward`, which run SSH on the client. |
+| `disable_gateway_peers` | `[openshell.gateway]` | `OPENSHELL_DISABLE_GATEWAY_PEERS` | Does not authenticate gateway peers and refuses `PeerRelay`. Only valid for a single-replica gateway; a gateway with a shared store refuses to start with it. |
+
+With an authorized key file set, client SSH offers the user's own keys, so the
+user's private key must match a key in the file. Set `require_client_ssh` with
+it, or gateway-run exec and TCP relays reach the sandbox without that key.
+
 ## Request ID capacity
 
 Clients that send a `request_id` get a durable admission for each mutation, such
@@ -334,6 +349,11 @@ log_level             = "info"
 
 # Activate only after retiring incompatible gateways and outstanding driver work.
 enable_sandbox_updates = false
+
+# Refuse gateway-run exec and TCP relays to sandbox ports.
+require_client_ssh = false
+# Refuse PeerRelay and skip peer authentication. Single-replica gateways only.
+disable_gateway_peers = false
 
 # Activate only after every gateway that can serve traffic supports workspace secrets.
 enable_workspace_secrets = false
