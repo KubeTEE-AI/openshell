@@ -23,7 +23,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   # Crates that carry fork changes. Add a crate here when a change touches it.
-  CHECKED_PACKAGES: -p openshell-core -p openshell-server -p openshell-supervisor-process
+  CHECKED_PACKAGES: -p openshell-core -p openshell-server -p openshell-supervisor-network -p openshell-supervisor-process
 
 jobs:
   rust:

@@ -10,6 +10,10 @@
 # 0.1.12-kubetee.0123456789ab. A tag is published once: the job fails if it
 # already exists. Each job prints the published <image>:<tag>@sha256:<digest>.
 #
+# The binaries report the plain upstream version, for example 0.1.12: NemoClaw
+# accepts only a gateway whose version equals the one it pins. The image tag, the
+# provenance and the SBOM carry the fork commit.
+#
 # Pull requests to kubetee-main build the images without logging in or pushing.
 
 name: KubeTEE Images
@@ -63,7 +67,7 @@ jobs:
           short_sha="${source_sha:0:12}"
           {
             echo "image_tag=${upstream_version}-kubetee.${short_sha}"
-            echo "cargo_version=${upstream_version}+kubetee.${short_sha}"
+            echo "cargo_version=${upstream_version}"
             echo "source_sha=${source_sha}"
           } >> "$GITHUB_OUTPUT"
           echo "Upstream release ${upstream_tag}, commit ${source_sha}, image tag ${upstream_version}-kubetee.${short_sha}"
